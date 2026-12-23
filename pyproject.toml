@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "http-security-header-checker"
+version = "1.0.0"
+description = "Zero-dependency CLI tool for auditing HTTP security headers, information disclosure headers, and security posture scores."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+authors = [
+    { name = "Fehmi Enes Kirazci" },
+]
+keywords = [
+    "cybersecurity",
+    "security-headers",
+    "http-headers",
+    "appsec",
+    "cli",
+    "hsts",
+    "csp",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Information Technology",
+    "Intended Audience :: System Administrators",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Internet :: WWW/HTTP",
+    "Topic :: Security",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/feneskrzc/http-security-header-checker"
+Repository = "https://github.com/feneskrzc/http-security-header-checker"
+Issues = "https://github.com/feneskrzc/http-security-header-checker/issues"
+
+[project.scripts]
+http-header-checker = "http_security_header_checker.cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,0 +1,7 @@
+# Synthetic example targets file for http-header-checker
+# Only scan endpoints you own or have explicit written authorization to test.
+# Lines starting with '#' and empty lines are ignored.
+
+https://example.com
+https://example.org
+http://127.0.0.1:8080/health
