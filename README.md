@@ -1,5 +1,10 @@
 # HTTP Security Header Checker
 
+[![CI](https://img.shields.io/github/actions/workflow/status/feneskrzc/http-security-header-checker/ci.yml?branch=main&label=CI)](https://github.com/feneskrzc/http-security-header-checker/actions/workflows/ci.yml)
+[![Python Version](https://img.shields.io/python/required-version-toml?tomlFilePath=https%3A%2F%2Fraw.githubusercontent.com%2Ffeneskrzc%2Fhttp-security-header-checker%2Fmain%2Fpyproject.toml)](https://github.com/feneskrzc/http-security-header-checker/blob/main/pyproject.toml)
+[![License](https://img.shields.io/github/license/feneskrzc/http-security-header-checker)](https://github.com/feneskrzc/http-security-header-checker/blob/main/LICENSE)
+[![Latest Release](https://img.shields.io/github/v/release/feneskrzc/http-security-header-checker)](https://github.com/feneskrzc/http-security-header-checker/releases/latest)
+
 A zero-dependency Python 3.11+ command-line tool for auditing HTTP security headers, identifying weak policy directives and information-disclosure headers, and computing an actionable security posture score (`0-100`) and letter grade (`A`-`F`).
 
 > **Authorized & Ethical Use Notice**
