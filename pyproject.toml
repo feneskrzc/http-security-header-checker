@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "http-security-header-checker"
-version = "1.0.0"
+version = "1.1.0"
 description = "Zero-dependency CLI tool for auditing HTTP security headers, information disclosure headers, and security posture scores."
 readme = "README.md"
 license = { file = "LICENSE" }

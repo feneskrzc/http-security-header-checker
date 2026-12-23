@@ -19,6 +19,7 @@ _SRC_DIR = str(Path(__file__).resolve().parents[1] / "src")
 if _SRC_DIR not in sys.path:
     sys.path.append(_SRC_DIR)
 
+from http_security_header_checker import __version__
 from http_security_header_checker.cli import main
 from http_security_header_checker.fetcher import FetchError, fetch_headers
 
@@ -37,6 +38,13 @@ class SyntheticSecurityHandler(BaseHTTPRequestHandler):
         """Write HTTP status line and Date header without Python's default Server header."""
         self.send_response_only(code)
         self.send_header("Date", self.date_time_string())
+
+    def _finish_body(self, body: bytes, *, send_body: bool) -> None:
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if send_body:
+            self.wfile.write(body)
 
     def _handle_request(self, *, send_body: bool) -> None:
         SyntheticSecurityHandler.last_user_agent = self.headers.get("User-Agent", "")
@@ -58,24 +66,27 @@ class SyntheticSecurityHandler(BaseHTTPRequestHandler):
             self.send_header("Permissions-Policy", "geolocation=(), camera=(), microphone=()")
             self.send_header("Cross-Origin-Opener-Policy", "same-origin")
             self.send_header("Cross-Origin-Resource-Policy", "same-origin")
-            body = b"secure ok"
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            if send_body:
-                self.wfile.write(body)
+            self._finish_body(b"secure ok", send_body=send_body)
+            return
+
+        if self.path == "/multi-csp":
+            self._send_status_without_default_server(200)
+            self.send_header("Content-Security-Policy", "default-src 'self'")
+            self.send_header("Content-Security-Policy", "script-src 'unsafe-inline'")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Permissions-Policy", "geolocation=(), camera=()")
+            self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self._finish_body(b"multi csp", send_body=send_body)
             return
 
         if self.path == "/insecure":
             self._send_status_without_default_server(200)
             self.send_header("Server", "SyntheticHTTP/1.2.3")
             self.send_header("X-Powered-By", "PHP/8.1.0")
-            body = b"insecure page"
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            if send_body:
-                self.wfile.write(body)
+            self._finish_body(b"insecure page", send_body=send_body)
             return
 
         if self.path == "/weak":
@@ -88,15 +99,10 @@ class SyntheticSecurityHandler(BaseHTTPRequestHandler):
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "SAMEORIGIN")
             self.send_header("Referrer-Policy", "unsafe-url")
-            self.send_header("Permissions-Policy", "camera=()")
+            self.send_header("Permissions-Policy", "camera=*, microphone=*")
             self.send_header("Cross-Origin-Opener-Policy", "unsafe-none")
             self.send_header("Cross-Origin-Resource-Policy", "same-site")
-            body = b"weak config"
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            if send_body:
-                self.wfile.write(body)
+            self._finish_body(b"weak config", send_body=send_body)
             return
 
         if self.path == "/redirect":
@@ -104,6 +110,38 @@ class SyntheticSecurityHandler(BaseHTTPRequestHandler):
             self.send_header("Location", "/secure")
             self.send_header("Content-Length", "0")
             self.end_headers()
+            return
+
+        if self.path == "/loop-a":
+            self._send_status_without_default_server(302)
+            self.send_header("Location", "/loop-b")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        if self.path == "/loop-b":
+            self._send_status_without_default_server(302)
+            self.send_header("Location", "/loop-a")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        if self.path == "/not-found":
+            self._send_status_without_default_server(404)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Server", "SyntheticErr/1.0")
+            self._finish_body(b"not found", send_body=send_body)
+            return
+
+        if self.path == "/server-error":
+            self._send_status_without_default_server(500)
+            self.send_header("Content-Security-Policy", "default-src 'self'")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Permissions-Policy", "geolocation=(), camera=()")
+            self.send_header("X-Powered-By", "SyntheticFramework/2.0")
+            self._finish_body(b"internal error", send_body=send_body)
             return
 
         self._send_status_without_default_server(404)
@@ -146,7 +184,7 @@ class TestLocalServerAndCLI(unittest.TestCase):
                 code = int(exc.code) if isinstance(exc.code, int) else 1
         return code, stdout_buf.getvalue(), stderr_buf.getvalue()
 
-    def test_secure_endpoint_cli_json(self) -> None:
+    def test_secure_endpoint_plain_http_downgrades_hsts(self) -> None:
         code, stdout, stderr = self._run_cli(
             [f"{self.base_url}/secure", "--format", "json"]
         )
@@ -154,10 +192,34 @@ class TestLocalServerAndCLI(unittest.TestCase):
         payload = json.loads(stdout)
         result = payload["results"][0]
         self.assertEqual(result["status_code"], 200)
-        self.assertEqual(result["score"], 100)
-        self.assertEqual(result["grade"], "A")
+        # Over plain http://, HSTS receives 0/15 warn credit (85/100 Grade B max)
+        self.assertEqual(result["score"], 85)
+        self.assertEqual(result["grade"], "B")
         self.assertEqual(result["info_disclosure"], [])
-        self.assertTrue(all(h["status"] == "pass" for h in result["headers"]))
+        by_name = {h["header"]: h for h in result["headers"]}
+        self.assertEqual(by_name["Strict-Transport-Security"]["status"], "warn")
+        self.assertEqual(by_name["Strict-Transport-Security"]["points"], 0.0)
+        self.assertIn("plain HTTP", by_name["Strict-Transport-Security"]["message"])
+        for header_name, finding in by_name.items():
+            if header_name != "Strict-Transport-Security":
+                self.assertEqual(finding["status"], "pass", header_name)
+
+    def test_multiple_csp_headers_live_server_exact_attribution(self) -> None:
+        fetched = fetch_headers(f"{self.base_url}/multi-csp")
+        csp_raw = [
+            val for key, val in fetched.raw_headers if key.lower() == "content-security-policy"
+        ]
+        self.assertEqual(csp_raw, ["default-src 'self'", "script-src 'unsafe-inline'"])
+
+        code, stdout, stderr = self._run_cli(
+            [f"{self.base_url}/multi-csp", "--format", "json"]
+        )
+        self.assertEqual(code, 0, stderr)
+        result = json.loads(stdout)["results"][0]
+        csp = next(h for h in result["headers"] if h["header"] == "Content-Security-Policy")
+        self.assertEqual(csp["status"], "warn")
+        self.assertIn("script-src uses 'unsafe-inline'", csp["message"])
+        self.assertNotIn("default-src uses 'unsafe-inline'", csp["message"])
 
     def test_insecure_endpoint_info_disclosure_and_score_zero(self) -> None:
         code, stdout, _ = self._run_cli(
@@ -172,7 +234,7 @@ class TestLocalServerAndCLI(unittest.TestCase):
         self.assertEqual(disclosed["Server"], "SyntheticHTTP/1.2.3")
         self.assertEqual(disclosed["X-Powered-By"], "PHP/8.1.0")
 
-    def test_weak_endpoint_flags_weak_configs(self) -> None:
+    def test_weak_endpoint_flags_weak_configs_and_wildcard_permissions(self) -> None:
         code, stdout, _ = self._run_cli(
             [f"{self.base_url}/weak", "--format", "json"]
         )
@@ -180,12 +242,16 @@ class TestLocalServerAndCLI(unittest.TestCase):
         result = json.loads(stdout)["results"][0]
         by_name = {h["header"]: h for h in result["headers"]}
         self.assertEqual(by_name["Strict-Transport-Security"]["status"], "warn")
+        self.assertEqual(by_name["Strict-Transport-Security"]["points"], 0.0)
         self.assertEqual(by_name["Content-Security-Policy"]["status"], "warn")
         self.assertEqual(by_name["Referrer-Policy"]["status"], "warn")
+        self.assertEqual(by_name["Permissions-Policy"]["status"], "warn")
+        self.assertIn("camera=*", by_name["Permissions-Policy"]["message"])
+        self.assertIn("microphone=*", by_name["Permissions-Policy"]["message"])
         self.assertEqual(by_name["Cross-Origin-Opener-Policy"]["status"], "warn")
         self.assertEqual(by_name["X-Content-Type-Options"]["status"], "pass")
         self.assertGreater(result["score"], 0)
-        self.assertLess(result["score"], 80)
+        self.assertLess(result["score"], 70)
 
     def test_redirect_followed_by_default(self) -> None:
         code, stdout, _ = self._run_cli(
@@ -196,7 +262,21 @@ class TestLocalServerAndCLI(unittest.TestCase):
         self.assertEqual(result["status_code"], 200)
         self.assertEqual(result["final_url"], f"{self.base_url}/secure")
         self.assertEqual(len(result["redirect_chain"]), 1)
-        self.assertEqual(result["score"], 100)
+        self.assertEqual(result["score"], 85)
+
+    def test_redirect_loop_terminates_cleanly_with_error(self) -> None:
+        with self.assertRaises(FetchError) as ctx:
+            fetch_headers(f"{self.base_url}/loop-a", timeout=3.0)
+        self.assertIn("loop", str(ctx.exception).lower())
+
+        code, stdout, _ = self._run_cli(
+            [f"{self.base_url}/loop-a", "--timeout", "3.0", "--format", "json"]
+        )
+        self.assertEqual(code, 1)
+        payload = json.loads(stdout)
+        self.assertEqual(payload["summary"]["failed"], 1)
+        self.assertIsNotNone(payload["results"][0]["error"])
+        self.assertIn("loop", payload["results"][0]["error"].lower())
 
     def test_no_redirects_evaluates_302_response(self) -> None:
         code, stdout, _ = self._run_cli(
@@ -208,6 +288,37 @@ class TestLocalServerAndCLI(unittest.TestCase):
         self.assertEqual(result["final_url"], f"{self.base_url}/redirect")
         self.assertEqual(result["redirect_chain"], [])
         self.assertEqual(result["score"], 0)
+
+    def test_http_404_and_500_error_responses_evaluated_gracefully(self) -> None:
+        code, stdout, stderr = self._run_cli(
+            [
+                f"{self.base_url}/not-found",
+                f"{self.base_url}/server-error",
+                "--format",
+                "json",
+            ]
+        )
+        self.assertEqual(code, 0, stderr)
+        payload = json.loads(stdout)
+        self.assertEqual(payload["summary"]["succeeded"], 2)
+        self.assertEqual(payload["summary"]["failed"], 0)
+
+        res_404, res_500 = payload["results"]
+        self.assertEqual(res_404["status_code"], 404)
+        self.assertIsNone(res_404["error"])
+        by_404 = {h["header"]: h for h in res_404["headers"]}
+        self.assertEqual(by_404["X-Content-Type-Options"]["status"], "pass")
+        self.assertEqual(by_404["X-Frame-Options"]["status"], "pass")
+        self.assertEqual(by_404["Referrer-Policy"]["status"], "pass")
+        self.assertEqual(res_404["info_disclosure"][0]["header"], "Server")
+
+        self.assertEqual(res_500["status_code"], 500)
+        self.assertIsNone(res_500["error"])
+        by_500 = {h["header"]: h for h in res_500["headers"]}
+        self.assertEqual(by_500["Content-Security-Policy"]["status"], "pass")
+        self.assertEqual(by_500["X-Content-Type-Options"]["status"], "pass")
+        self.assertEqual(by_500["Permissions-Policy"]["status"], "pass")
+        self.assertEqual(res_500["info_disclosure"][0]["header"], "X-Powered-By")
 
     def test_head_method_and_custom_user_agent(self) -> None:
         custom_ua = "SecurityAuditBot/2.0"
@@ -225,7 +336,7 @@ class TestLocalServerAndCLI(unittest.TestCase):
         self.assertEqual(code, 0)
         result = json.loads(stdout)["results"][0]
         self.assertEqual(result["method"], "HEAD")
-        self.assertEqual(result["score"], 100)
+        self.assertEqual(result["score"], 85)
         self.assertEqual(SyntheticSecurityHandler.last_method, "HEAD")
         self.assertEqual(SyntheticSecurityHandler.last_user_agent, custom_ua)
 
@@ -234,7 +345,7 @@ class TestLocalServerAndCLI(unittest.TestCase):
             [f"{self.base_url}/secure", "--format", "table"]
         )
         self.assertEqual(code_tbl, 0)
-        self.assertIn("Score: 100/100 | Grade: A", out_tbl)
+        self.assertIn("Score: 85/100 | Grade: B", out_tbl)
         self.assertIn("Strict-Transport-Security", out_tbl)
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -271,17 +382,22 @@ class TestLocalServerAndCLI(unittest.TestCase):
             self.assertEqual(code, 0)
             payload = json.loads(stdout)
             self.assertEqual(payload["summary"]["total_targets"], 2)
-            self.assertEqual(payload["results"][0]["score"], 100)
-            self.assertLess(payload["results"][1]["score"], 100)
+            self.assertEqual(payload["results"][0]["score"], 85)
+            self.assertLess(payload["results"][1]["score"], 85)
 
     def test_fail_below_gate_exit_codes(self) -> None:
         code_pass, _, _ = self._run_cli(
-            [f"{self.base_url}/secure", "--fail-below", "90"]
+            [f"{self.base_url}/secure", "--fail-below", "80"]
         )
         self.assertEqual(code_pass, 0)
 
+        code_fail_plain_http, _, _ = self._run_cli(
+            [f"{self.base_url}/secure", "--fail-below", "90"]
+        )
+        self.assertEqual(code_fail_plain_http, 1)
+
         code_fail, _, _ = self._run_cli(
-            [f"{self.base_url}/weak", "--fail-below", "90"]
+            [f"{self.base_url}/weak", "--fail-below", "80"]
         )
         self.assertEqual(code_fail, 1)
 
@@ -312,10 +428,14 @@ class TestLocalServerAndCLI(unittest.TestCase):
         self.assertIsNotNone(payload["results"][0]["error"])
         self.assertIsNotNone(payload["results"][1]["error"])
 
-    def test_help_displays_authorized_use_notice(self) -> None:
+    def test_help_and_version(self) -> None:
         code, stdout, _ = self._run_cli(["--help"])
         self.assertEqual(code, 0)
         self.assertIn("AUTHORIZED USE ONLY", stdout)
+
+        ver_code, ver_out, _ = self._run_cli(["--version"])
+        self.assertEqual(ver_code, 0)
+        self.assertIn(__version__, ver_out)
 
 
 if __name__ == "__main__":

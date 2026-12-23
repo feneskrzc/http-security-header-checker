@@ -13,6 +13,7 @@ from . import __version__
 
 DEFAULT_USER_AGENT = f"http-header-checker/{__version__}"
 VALID_METHODS: frozenset[str] = frozenset({"GET", "HEAD"})
+MAX_REDIRECTS = 10
 
 
 class FetchError(Exception):
@@ -28,16 +29,19 @@ class FetchResult:
     status_code: int
     method: str
     headers: dict[str, str]
+    raw_headers: list[tuple[str, str]] = field(default_factory=list)
     redirect_chain: list[str] = field(default_factory=list)
 
 
 class _TrackingRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Redirect handler that either records redirect hops or disables redirects."""
+    """Redirect handler that records hops, enforces loop/hop limits, or disables redirects."""
 
-    def __init__(self, *, follow_redirects: bool) -> None:
+    def __init__(self, *, follow_redirects: bool, max_redirects: int = MAX_REDIRECTS) -> None:
         super().__init__()
         self.follow_redirects = follow_redirects
+        self.max_redirects = max_redirects
         self.redirect_chain: list[str] = []
+        self._visited_urls: set[str] = set()
 
     def redirect_request(
         self,
@@ -51,13 +55,31 @@ class _TrackingRedirectHandler(urllib.request.HTTPRedirectHandler):
         if not self.follow_redirects:
             return None
 
+        self._visited_urls.add(req.full_url)
         resolved_url = urljoin(req.full_url, newurl)
         parsed = urlparse(resolved_url)
         if parsed.scheme.lower() not in {"http", "https"}:
+            if hasattr(fp, "close"):
+                fp.close()
             raise urllib.error.URLError(
                 f"Blocked redirect to unsupported scheme: {parsed.scheme!r}"
             )
 
+        if resolved_url in self._visited_urls:
+            if hasattr(fp, "close"):
+                fp.close()
+            raise urllib.error.URLError(
+                f"Redirect loop detected: {req.full_url} -> {resolved_url}"
+            )
+
+        if len(self.redirect_chain) >= self.max_redirects:
+            if hasattr(fp, "close"):
+                fp.close()
+            raise urllib.error.URLError(
+                f"Maximum redirect limit ({self.max_redirects}) exceeded."
+            )
+
+        self._visited_urls.add(resolved_url)
         self.redirect_chain.append(f"{code} {req.full_url} -> {resolved_url}")
         redirected = super().redirect_request(req, fp, code, msg, headers, resolved_url)
         if redirected is not None and req.get_method() == "HEAD":
@@ -84,21 +106,32 @@ def validate_url(url: str) -> str:
     return cleaned
 
 
-def _extract_headers(message: http.client.HTTPMessage) -> dict[str, str]:
-    """Convert an HTTPMessage header container into a merged dict preserving values."""
+def _extract_raw_headers(message: http.client.HTTPMessage) -> list[tuple[str, str]]:
+    """Extract raw (name, value) header pairs preserving duplicate header lines."""
+    return [(key.strip(), value.strip()) for key, value in message.items()]
+
+
+def _merge_headers(raw_headers: list[tuple[str, str]]) -> dict[str, str]:
+    """Convert raw header pairs into a case-preserving merged dictionary."""
     extracted: dict[str, str] = {}
-    for key, value in message.items():
-        clean_key = key.strip()
-        clean_val = value.strip()
+    for clean_key, clean_val in raw_headers:
         lower_existing = next(
             (existing for existing in extracted if existing.lower() == clean_key.lower()),
             None,
         )
         if lower_existing is not None:
-            extracted[lower_existing] = f"{extracted[lower_existing]}, {clean_val}"
+            if extracted[lower_existing] and clean_val:
+                extracted[lower_existing] = f"{extracted[lower_existing]}, {clean_val}"
+            elif clean_val:
+                extracted[lower_existing] = clean_val
         else:
             extracted[clean_key] = clean_val
     return extracted
+
+
+def _extract_headers(message: http.client.HTTPMessage) -> dict[str, str]:
+    """Convert an HTTPMessage header container into a merged dict preserving values."""
+    return _merge_headers(_extract_raw_headers(message))
 
 
 def fetch_headers(
@@ -133,18 +166,21 @@ def fetch_headers(
 
     try:
         with opener.open(request, timeout=timeout) as response:
-            headers = _extract_headers(response.headers)
+            raw_headers = _extract_raw_headers(response.headers)
+            headers = _merge_headers(raw_headers)
             return FetchResult(
                 url=validated_url,
                 final_url=response.geturl(),
                 status_code=int(response.status),
                 method=normalized_method,
                 headers=headers,
+                raw_headers=raw_headers,
                 redirect_chain=redirect_handler.redirect_chain,
             )
     except urllib.error.HTTPError as exc:
         try:
-            headers = _extract_headers(exc.headers) if exc.headers else {}
+            raw_headers = _extract_raw_headers(exc.headers) if exc.headers else []
+            headers = _merge_headers(raw_headers)
             final_url = exc.geturl() or validated_url
             return FetchResult(
                 url=validated_url,
@@ -152,6 +188,7 @@ def fetch_headers(
                 status_code=int(exc.code),
                 method=normalized_method,
                 headers=headers,
+                raw_headers=raw_headers,
                 redirect_chain=redirect_handler.redirect_chain,
             )
         finally:

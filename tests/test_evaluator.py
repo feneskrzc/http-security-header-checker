@@ -44,6 +44,19 @@ class TestEvaluator(unittest.TestCase):
         self.assertTrue(all(h.status == "pass" for h in report.headers))
         self.assertEqual(report.info_disclosure, [])
 
+    def test_explicit_https_scheme_override_scores_100_grade_a(self) -> None:
+        report = evaluate_headers(
+            SECURE_HEADERS,
+            url="http://127.0.0.1:8080/secure",
+            scheme="https",
+            status_code=200,
+        )
+        self.assertEqual(report.score, 100)
+        self.assertEqual(report.grade, "A")
+        hsts = next(h for h in report.headers if h.header == "Strict-Transport-Security")
+        self.assertEqual(hsts.status, "pass")
+        self.assertEqual(hsts.points, 15.0)
+
     def test_case_insensitive_header_evaluation(self) -> None:
         mixed_case = {k.lower(): v for k, v in SECURE_HEADERS.items()}
         mixed_case["X-CONTENT-TYPE-OPTIONS"] = mixed_case.pop("x-content-type-options")
@@ -57,11 +70,39 @@ class TestEvaluator(unittest.TestCase):
         self.assertEqual(report.grade, "F")
         self.assertTrue(all(h.status == "missing" for h in report.headers))
 
-    def test_hsts_notes_plain_http_scheme(self) -> None:
+    def test_hsts_plain_http_downgrades_score_and_warns(self) -> None:
         report = evaluate_headers(SECURE_HEADERS, url="http://127.0.0.1:8080/secure")
         hsts = next(h for h in report.headers if h.header == "Strict-Transport-Security")
-        self.assertEqual(hsts.status, "pass")
+        self.assertEqual(hsts.status, "warn")
+        self.assertEqual(hsts.points, 0.0)
         self.assertIn("plain HTTP", hsts.message)
+        self.assertIn("RFC 6797", hsts.message)
+        self.assertIn("HTTPS", hsts.remediation)
+        # Cannot achieve 100/A over plain HTTP (85/100 Grade B max)
+        self.assertEqual(report.score, 85)
+        self.assertEqual(report.grade, "B")
+
+    def test_hsts_redirect_from_http_to_https_awards_full_credit(self) -> None:
+        report = evaluate_headers(
+            SECURE_HEADERS,
+            url="http://example.com/",
+            final_url="https://example.com/",
+        )
+        hsts = next(h for h in report.headers if h.header == "Strict-Transport-Security")
+        self.assertEqual(hsts.status, "pass")
+        self.assertEqual(hsts.points, 15.0)
+        self.assertEqual(report.score, 100)
+        self.assertEqual(report.grade, "A")
+
+    def test_hsts_plain_http_with_weak_max_age_warns_zero_points(self) -> None:
+        weak_hsts = dict(SECURE_HEADERS)
+        weak_hsts["Strict-Transport-Security"] = "max-age=60"
+        report = evaluate_headers(weak_hsts, url="http://127.0.0.1:8080/weak")
+        hsts = next(h for h in report.headers if h.header == "Strict-Transport-Security")
+        self.assertEqual(hsts.status, "warn")
+        self.assertEqual(hsts.points, 0.0)
+        self.assertIn("plain HTTP", hsts.message)
+        self.assertIn("31536000", hsts.message)
 
     def test_hsts_weak_max_age_and_missing_subdomains(self) -> None:
         short_hsts = dict(SECURE_HEADERS)
@@ -95,6 +136,85 @@ class TestEvaluator(unittest.TestCase):
         self.assertIn("unsafe-inline", csp.message)
         self.assertIn("unsafe-eval", csp.message)
         self.assertIn("wildcard '*'", csp.message)
+
+    def test_csp_multiple_headers_exact_directive_attribution(self) -> None:
+        raw_headers: list[tuple[str, str]] = [
+            (k, v) for k, v in SECURE_HEADERS.items() if k != "Content-Security-Policy"
+        ]
+        raw_headers.append(("Content-Security-Policy", "default-src 'self'"))
+        raw_headers.append(("Content-Security-Policy", "script-src 'unsafe-inline'"))
+
+        report = evaluate_headers(raw_headers, url="https://example.com/")
+        csp = next(h for h in report.headers if h.header == "Content-Security-Policy")
+        self.assertEqual(csp.status, "warn")
+        self.assertIn("script-src uses 'unsafe-inline'", csp.message)
+        self.assertNotIn("default-src uses 'unsafe-inline'", csp.message)
+
+    def test_csp_comma_separated_policies_in_single_header(self) -> None:
+        headers = dict(SECURE_HEADERS)
+        headers["Content-Security-Policy"] = (
+            "default-src 'self', script-src 'unsafe-inline', img-src *"
+        )
+        report = evaluate_headers(headers, url="https://example.com/")
+        csp = next(h for h in report.headers if h.header == "Content-Security-Policy")
+        self.assertEqual(csp.status, "warn")
+        self.assertIn("script-src uses 'unsafe-inline'", csp.message)
+        self.assertIn("img-src uses wildcard '*'", csp.message)
+        self.assertNotIn("default-src uses 'unsafe-inline'", csp.message)
+
+    def test_csp_multiple_strong_headers_pass_and_support_frame_ancestors(self) -> None:
+        raw_headers: list[tuple[str, str]] = [
+            (k, v)
+            for k, v in SECURE_HEADERS.items()
+            if k not in {"Content-Security-Policy", "X-Frame-Options"}
+        ]
+        raw_headers.append(("Content-Security-Policy", "default-src 'self'; object-src 'none'"))
+        raw_headers.append(("Content-Security-Policy", "frame-ancestors 'none'"))
+
+        report = evaluate_headers(raw_headers, url="https://example.com/")
+        csp = next(h for h in report.headers if h.header == "Content-Security-Policy")
+        xfo = next(h for h in report.headers if h.header == "X-Frame-Options")
+        self.assertEqual(csp.status, "pass")
+        self.assertIn("2 policies evaluated", csp.message)
+        self.assertEqual(xfo.status, "pass")
+        self.assertIn("frame-ancestors", xfo.message)
+        self.assertEqual(report.score, 100)
+
+    def test_permissions_policy_restrictive_vs_wildcard(self) -> None:
+        for strong_policy in (
+            "geolocation=(), camera=(), microphone=()",
+            'geolocation=(self), camera=(self "https://example.com")',
+            "interest-cohort=()",
+        ):
+            headers = dict(SECURE_HEADERS)
+            headers["Permissions-Policy"] = strong_policy
+            report = evaluate_headers(headers, url="https://example.com/")
+            pp = next(h for h in report.headers if h.header == "Permissions-Policy")
+            self.assertEqual(pp.status, "pass", f"Expected pass for {strong_policy}")
+            self.assertEqual(pp.points, 10.0)
+
+        for weak_policy, expected_token in (
+            ("camera=*, microphone=*", "camera=*"),
+            ("geolocation=*, camera=()", "geolocation=*"),
+            ("geolocation=(*), camera=()", "geolocation=(*)"),
+            ("camera=(self *)", "camera=(self *)"),
+        ):
+            headers = dict(SECURE_HEADERS)
+            headers["Permissions-Policy"] = weak_policy
+            report = evaluate_headers(headers, url="https://example.com/")
+            pp = next(h for h in report.headers if h.header == "Permissions-Policy")
+            self.assertEqual(pp.status, "warn", f"Expected warn for {weak_policy}")
+            self.assertEqual(pp.points, 5.0)
+            self.assertIn(expected_token, pp.message)
+            self.assertIn("wildcard", pp.message.lower())
+
+        # Empty Permissions-Policy warns with reduced credit
+        empty_headers = dict(SECURE_HEADERS)
+        empty_headers["Permissions-Policy"] = "   "
+        empty_report = evaluate_headers(empty_headers, url="https://example.com/")
+        pp_empty = next(h for h in empty_report.headers if h.header == "Permissions-Policy")
+        self.assertEqual(pp_empty.status, "warn")
+        self.assertEqual(pp_empty.points, 2.5)
 
     def test_x_content_type_options_validation(self) -> None:
         headers = dict(SECURE_HEADERS)

@@ -14,14 +14,15 @@ A zero-dependency Python 3.11+ command-line tool for auditing HTTP security head
 
 - **Zero Third-Party Dependencies**: Built exclusively with the Python 3.11+ standard library.
 - **8 Core Security Headers Evaluated (Case-Insensitive)**:
-  1. `Strict-Transport-Security` (HSTS) — checks presence, `max-age >= 31536000`, `includeSubDomains`, `preload`, and notes when the target is accessed over plain `http://`.
-  2. `Content-Security-Policy` (CSP) — checks presence and flags weak tokens (`'unsafe-inline'`, `'unsafe-eval'`, wildcard `*`).
+  1. `Strict-Transport-Security` (HSTS) — checks presence, `max-age >= 31536000`, `includeSubDomains`, and `preload`. Per **RFC 6797 Section 8.1**, browsers ignore HSTS over plain `http://`, so plain HTTP responses with HSTS are flagged as `WARN` with `0/15` HSTS credit (capping plain HTTP targets at `85/100`, Grade `B`) until served over HTTPS.
+  2. `Content-Security-Policy` (CSP) — preserves raw multi-value headers and parses each policy independently (handling both **multiple `Content-Security-Policy` response headers** and **comma-separated policies** per RFC 9110 / W3C CSP3) with exact per-directive attribution for `'unsafe-inline'`, `'unsafe-eval'`, and wildcard `*`.
   3. `X-Content-Type-Options` — verifies exact `nosniff`.
-  4. `X-Frame-Options` — validates `DENY` or `SAMEORIGIN`, and recognizes modern CSP `frame-ancestors` clickjacking protection.
+  4. `X-Frame-Options` — validates `DENY` or `SAMEORIGIN`, and recognizes modern CSP `frame-ancestors` clickjacking protection across single or multiple CSP policies.
   5. `Referrer-Policy` — validates strong policies (`no-referrer`, `same-origin`, `strict-origin`, `strict-origin-when-cross-origin`) and flags weak values such as `unsafe-url`.
-  6. `Permissions-Policy` — verifies non-empty presence.
+  6. `Permissions-Policy` — validates non-empty restrictive directives (e.g., `geolocation=(), camera=(), microphone=()`) and flags overly permissive wildcard allowlists (such as `camera=*`, `microphone=*`, `geolocation=*`, or `(*)`) as `WARN` with remediation guidance.
   7. `Cross-Origin-Opener-Policy` (COOP) — validates recommended isolation values (`same-origin`, `same-origin-allow-popups`).
   8. `Cross-Origin-Resource-Policy` (CORP) — validates `same-origin`, `same-site`, or `cross-origin`.
+- **Resilient HTTP Fetching**: Detects redirect loops and excessive redirect chains cleanly with an error instead of hanging, and gracefully evaluates headers returned on HTTP error responses (`404`, `500`, etc.).
 - **Information-Disclosure Detection**: Flags `Server`, `X-Powered-By`, and `X-AspNet-Version` headers with remediation guidance and score penalties.
 - **Scoring & Grading**: Produces per-header status (`pass`, `warn`, `missing`), actionable remediation advice, overall score (`0-100`), and letter grade (`A`-`F`).
 - **Flexible Reporting & CI Integration**: Supports `table`, `json`, and `csv` output formats, `--output <file>`, batch scanning via `--targets-file`, redirect inspection (`--no-redirects`), `GET`/`HEAD` selection, custom `User-Agent`, and `--fail-below <score>` CI gates.
@@ -61,28 +62,28 @@ http-header-checker [OPTIONS] [URL ...]
 
 ### Examples
 
-#### 1. Audit a local or authorized endpoint (Table output)
+#### 1. Audit a local plain-HTTP endpoint (RFC 6797 HSTS downgrade shown)
 
 ```bash
 http-header-checker http://127.0.0.1:8080/secure
 ```
 
-Sample output:
+Sample output (over plain `http://`, HSTS is downgraded to `WARN` with `0/15` credit; serving the exact same headers over `https://` scores `100/100 | Grade: A`):
 
 ```text
 ========================================================================================
 Target: http://127.0.0.1:8080/secure
-HTTP 200 (GET) | Score: 100/100 | Grade: A
+HTTP 200 (GET) | Score: 85/100 | Grade: B
 
 +------------------------------+--------+--------------------------------------+--------------------------------------------------------------------------------+
 | Header                       | Status | Value                                | Assessment                                                                     |
 +------------------------------+--------+--------------------------------------+--------------------------------------------------------------------------------+
-| Strict-Transport-Security    | PASS   | max-age=63072000; includeSubDomai... | Configured with max-age=63072000 with 'includeSubDomains' and 'preload'. No... |
+| Strict-Transport-Security    | WARN   | max-age=63072000; includeSubDomai... | HSTS header is ignored over plain HTTP (RFC 6797 Section 8.1); HTTPS is req... |
 | Content-Security-Policy      | PASS   | default-src 'self'; script-src 's... | Content-Security-Policy is present without obvious weak directives.            |
 | X-Content-Type-Options       | PASS   | nosniff                              | Correctly set to 'nosniff'.                                                    |
 | X-Frame-Options              | PASS   | DENY                                 | Clickjacking protection enabled with 'DENY'. Also reinforced by CSP frame-a... |
 | Referrer-Policy              | PASS   | strict-origin-when-cross-origin      | Strong referrer policy 'strict-origin-when-cross-origin' configured.           |
-| Permissions-Policy           | PASS   | geolocation=(), camera=(), microp... | Permissions-Policy is present.                                                 |
+| Permissions-Policy           | PASS   | geolocation=(), camera=(), microp... | Permissions-Policy is configured with restrictive directives.                  |
 | Cross-Origin-Opener-Policy   | PASS   | same-origin                          | Recommended COOP value 'same-origin' configured.                               |
 | Cross-Origin-Resource-Policy | PASS   | same-origin                          | Valid CORP value 'same-origin' configured.                                     |
 +------------------------------+--------+--------------------------------------+--------------------------------------------------------------------------------+
@@ -106,7 +107,7 @@ HTTP 200 (GET) | Score: 0/100 | Grade: F
 +------------------------------+---------+-----------+--------------------------------------------------------------------------------+
 | Header                       | Status  | Value     | Assessment                                                                     |
 +------------------------------+---------+-----------+--------------------------------------------------------------------------------+
-| Strict-Transport-Security    | MISSING | <missing> | Header is missing. Note: Target was accessed over plain HTTP; browsers igno... |
+| Strict-Transport-Security    | MISSING | <missing> | Header is missing. Target was accessed over plain HTTP; per RFC 6797 Sectio... |
 | Content-Security-Policy      | MISSING | <missing> | Header is missing. Remediation: Define a restrictive Content-Security-Polic... |
 | X-Content-Type-Options       | MISSING | <missing> | Header is missing. Remediation: Set 'X-Content-Type-Options: nosniff' to pr... |
 | X-Frame-Options              | MISSING | <missing> | Header is missing and no CSP frame-ancestors directive was found. Remediati... |
@@ -124,7 +125,7 @@ Information Disclosure Warnings:
 #### 3. Batch audit with JSON/CSV export and CI score threshold
 
 ```bash
-http-header-checker --targets-file examples/targets.txt --format json --output report.json --fail-below 80
+http-header-checker --targets-file examples/targets.txt --format json --output headers-report.json --fail-below 80
 ```
 
 #### 4. Inspect redirect responses without following redirects using `HEAD`
@@ -137,12 +138,12 @@ http-header-checker https://example.com --method HEAD --no-redirects --format cs
 
 Each of the 8 core security headers contributes weighted points summing to 100:
 
-- `Content-Security-Policy`: 20
-- `Strict-Transport-Security`: 15
+- `Content-Security-Policy`: 20 (each CSP header/policy parsed independently per RFC 9110 & W3C CSP3)
+- `Strict-Transport-Security`: 15 (`0` points and `WARN` when served over plain `http://` per RFC 6797 Section 8.1)
 - `X-Frame-Options` (or CSP `frame-ancestors`): 13
 - `X-Content-Type-Options`: 12
 - `Referrer-Policy`: 10
-- `Permissions-Policy`: 10
+- `Permissions-Policy`: 10 (reduced to `5` points and `WARN` when wildcard allowlists like `camera=*` or `(*)` are detected)
 - `Cross-Origin-Opener-Policy`: 10
 - `Cross-Origin-Resource-Policy`: 10
 
@@ -156,9 +157,9 @@ Each detected information-disclosure header (`Server`, `X-Powered-By`, `X-AspNet
 | `60 - 69` | `D` |
 | `0 - 59` | `F` |
 
-## Running Tests
+## Running Tests & Local Validation
 
-All automated tests run 100% locally against a synthetic `http.server.ThreadingHTTPServer` bound to `127.0.0.1` and never contact external hosts:
+All automated tests and CLI verification runs execute 100% locally against a synthetic `http.server.ThreadingHTTPServer` bound to loopback `127.0.0.1` — no external hosts are contacted, and synthetic fixtures cover multi-CSP headers, plain-HTTP vs. HTTPS HSTS evaluation, wildcard `Permissions-Policy` directives, redirect loops, and `404`/`500` error responses:
 
 ```bash
 python -m unittest discover -s tests -v
@@ -184,6 +185,7 @@ http-security-header-checker/
 │   ├── test_fetcher_and_cli.py
 │   └── test_reporting.py
 ├── .gitignore
+├── CHANGELOG.md
 ├── LICENSE
 ├── pyproject.toml
 ├── README.md

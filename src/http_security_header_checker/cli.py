@@ -143,7 +143,7 @@ def check_target(
         return TargetReport(url=url, method=method, error=str(exc))
 
     return evaluate_headers(
-        fetched.headers,
+        fetched.raw_headers if fetched.raw_headers else fetched.headers,
         url=fetched.url,
         final_url=fetched.final_url,
         status_code=fetched.status_code,

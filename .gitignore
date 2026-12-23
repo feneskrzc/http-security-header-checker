@@ -42,3 +42,9 @@ ENV/
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Local personal audit outputs
+reports/
+*.audit.json
+*.audit.csv
+headers-report.*
